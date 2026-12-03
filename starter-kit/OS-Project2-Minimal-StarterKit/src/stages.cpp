@@ -240,11 +240,193 @@ int run_stage2(int from_stage1_fd, int to_stage3_fd) {
 
 // ---------------------------------------------------------------- Stage 3
 
+namespace {
+
+bool trace_enabled() {
+    static const bool enabled = std::getenv("OS2_TRACE") != nullptr;
+    return enabled;
+}
+
+struct WorkerHandle {
+    pid_t pid = -1;
+    int fd = -1;
+    std::uint64_t window = 0;
+};
+
+bool reap(pid_t pid, int& status) {
+    for (;;) {
+        pid_t r = ::waitpid(pid, &status, 0);
+        if (r == pid) return true;
+        if (r < 0 && errno == EINTR) continue;
+        return false;
+    }
+}
+
+// Runs inside the forked worker: repairs exactly one window of the row it
+// inherited through fork and writes the answer to its private pipe.
+[[noreturn]] void worker_main(const proto::Message& row, std::uint64_t window_id,
+                              std::size_t window, int write_fd) {
+    std::vector<double> out(window);
+    std::size_t start = static_cast<std::size_t>(window_id) * window;
+    algo::repair_window(row.values.data() + start, row.mask.data() + start, window,
+                        out.data());
+    bool sent = proto::send_worker_result(write_fd, row.seq, window_id, out.data(),
+                                          window);
+    close(write_fd);
+    _exit(sent ? 0 : 1);
+}
+
+// Validates one worker's reply and stores it at its chunk position.
+bool collect_reply(const WorkerHandle& w, const proto::Message& row,
+                   std::size_t window, std::vector<double>& result) {
+    proto::Message reply;
+    proto::RecvStatus st = proto::recv_message(w.fd, reply);
+    if (st != proto::RecvStatus::Ok) {
+        std::fprintf(stderr, "stage3: window %llu: reply failed: %s\n",
+                     static_cast<unsigned long long>(w.window), proto::describe(st));
+        return false;
+    }
+    if (reply.type != proto::MsgType::WorkerResult || reply.seq != row.seq ||
+        reply.a != w.window || reply.b != window || reply.values.size() != window) {
+        std::fprintf(stderr, "stage3: window %llu: worker sent a wrong reply\n",
+                     static_cast<unsigned long long>(w.window));
+        return false;
+    }
+    std::copy(reply.values.begin(), reply.values.end(),
+              result.begin() + static_cast<std::ptrdiff_t>(w.window * window));
+    proto::Message extra;
+    st = proto::recv_message(w.fd, extra);
+    if (st != proto::RecvStatus::CleanEof) {
+        std::fprintf(stderr, "stage3: window %llu: unexpected extra data from worker\n",
+                     static_cast<unsigned long long>(w.window));
+        return false;
+    }
+    return true;
+}
+
+// Processes all full windows of one row, at most `limit` workers at a time.
+bool process_row(const proto::Message& row, std::size_t window, unsigned limit,
+                 int from_stage2_fd, int to_main_fd, std::vector<double>& result) {
+    std::size_t windows = row.values.size() / window;
+    result.assign(windows * window, 0.0);
+    unsigned live = 0;
+
+    for (std::size_t first = 0; first < windows; first += limit) {
+        std::size_t batch = std::min<std::size_t>(limit, windows - first);
+        std::vector<WorkerHandle> workers;
+        workers.reserve(batch);
+        bool ok = true;
+
+        for (std::size_t i = 0; i < batch; ++i) {
+            std::uint64_t window_id = first + i;
+            int fds[2];
+            if (::pipe(fds) != 0) {
+                std::fprintf(stderr, "stage3: pipe failed: %s\n", std::strerror(errno));
+                ok = false;
+                break;
+            }
+            pid_t pid = ::fork();
+            if (pid < 0) {
+                std::fprintf(stderr, "stage3: fork failed: %s\n", std::strerror(errno));
+                close(fds[0]);
+                close(fds[1]);
+                ok = false;
+                break;
+            }
+            if (pid == 0) {
+                close(fds[0]);
+                close(from_stage2_fd);
+                close(to_main_fd);
+                for (const WorkerHandle& other : workers) close(other.fd);
+                worker_main(row, window_id, window, fds[1]);
+            }
+            close(fds[1]);
+            workers.push_back({pid, fds[0], window_id});
+            ++live;
+            if (trace_enabled()) {
+                std::fprintf(stderr, "[trace] spawn row=%llu window=%llu pid=%d live=%u\n",
+                             static_cast<unsigned long long>(row.seq),
+                             static_cast<unsigned long long>(window_id), pid, live);
+            }
+        }
+
+        // Read every reply to the end before waitpid: a worker that is blocked
+        // on a full pipe can only exit once somebody reads its answer.
+        for (const WorkerHandle& w : workers) {
+            if (!ok || !collect_reply(w, row, window, result)) {
+                ok = false;
+                proto::drain_fd(w.fd);
+            }
+            close(w.fd);
+        }
+
+        for (const WorkerHandle& w : workers) {
+            int status = 0;
+            bool reaped = reap(w.pid, status);
+            --live;
+            if (trace_enabled()) {
+                std::fprintf(stderr, "[trace] reap row=%llu window=%llu pid=%d live=%u\n",
+                             static_cast<unsigned long long>(row.seq),
+                             static_cast<unsigned long long>(w.window), w.pid, live);
+            }
+            if (!reaped || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+                std::fprintf(stderr, "stage3: window %llu: worker failed\n",
+                             static_cast<unsigned long long>(w.window));
+                ok = false;
+            }
+        }
+        if (!ok) return false;
+    }
+    return true;
+}
+
+}  // namespace
+
 int run_stage3(int from_stage2_fd, int to_main_fd, std::size_t window_size,
                unsigned worker_limit) {
-    (void)from_stage2_fd;
-    (void)to_main_fd;
-    (void)window_size;
-    (void)worker_limit;
-    return 1;
+    proto::Message row;
+    std::vector<double> result;
+    std::uint64_t rows = 0;
+
+    for (;;) {
+        proto::RecvStatus st = proto::recv_message(from_stage2_fd, row);
+        if (st != proto::RecvStatus::Ok) {
+            std::fprintf(stderr, "stage3: receiving from stage2 failed: %s\n",
+                         proto::describe(st));
+            return 1;
+        }
+        if (row.type == proto::MsgType::End) {
+            if (row.a != rows) {
+                std::fprintf(stderr, "stage3: row count mismatch (%llu vs %llu)\n",
+                             static_cast<unsigned long long>(row.a),
+                             static_cast<unsigned long long>(rows));
+                return 1;
+            }
+            break;
+        }
+        if (row.type != proto::MsgType::Row || row.seq != rows) {
+            std::fprintf(stderr, "stage3: unexpected message type/sequence\n");
+            return 1;
+        }
+
+        if (!process_row(row, window_size, worker_limit, from_stage2_fd, to_main_fd,
+                         result)) {
+            return 1;
+        }
+        std::uint64_t windows = row.values.size() / window_size;
+        if (!proto::send_row_result(to_main_fd, rows, windows, window_size,
+                                    result.data())) {
+            std::fprintf(stderr, "stage3: cannot send row %llu to main: %s\n",
+                         static_cast<unsigned long long>(rows), std::strerror(errno));
+            return 1;
+        }
+        ++rows;
+    }
+
+    if (!proto::send_end(to_main_fd, rows)) {
+        std::fprintf(stderr, "stage3: cannot send end marker: %s\n",
+                     std::strerror(errno));
+        return 1;
+    }
+    return 0;
 }

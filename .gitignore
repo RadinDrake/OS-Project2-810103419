@@ -4,4 +4,4 @@ output.txt
 output.txt.tmp.*
 __pycache__/
 *.pyc
-experiments/bin/
+**/experiments/bin/
